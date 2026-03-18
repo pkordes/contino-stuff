@@ -1,0 +1,200 @@
+default:
+  image: shared-docker-remote.artifactory.int.bell.ca/maven:3-eclipse-temurin-17
+  tags:
+    - pnt
+    # - shared-openstack
+    # - shared-docker
+
+variables:
+  RUNNER_GENERATE_ARTIFACTS_METADATA: "true"
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: ""
+  BUILD_VERSION_COMMIT: $CI_COMMIT_SHORT_SHA
+  BUILD_VERSION: "$BUILD_VERSION_COMMIT"
+  ARTIFACTORY_REPOSITORY: shared-templates-maven-dev-local
+  DEPLOY_ENVIRONMENT: dev
+
+  # required by unit-test include
+  JUNIT_REPORT_PATH: target/surefire-reports/TEST-com.example.demo.DemoApplicationTests.xml
+  MIN_COVERAGE_PERCENTAGE: 80
+  # required by build-push-image-metadata include
+  ARTIFACTORY_REPO: "$ARTIFACTORY_REPOSITORY.artifactory.int.bell.ca:443"
+  SLSA_REPORT_PATH: "$ARTIFACTORY_REPOSITORY/com/example/demo/$BUILD_VERSION/artifacts-metadata.json"
+  # required by scan-sonarqube include
+  SONARQUBE_PROJECT_KEY: contino_devsecops-framework_java-example-app
+  # required by tagging include
+  ARTIFACTORY_PATH: "$ARTIFACTORY_REPOSITORY/com/example/demo/$BUILD_VERSION/demo-$BUILD_VERSION.war"
+  # required by build-push-image include
+  XRAY_SCAN_PATH: "default/$ARTIFACTORY_PATH"
+  
+  VAULT_AUTH_ROLE: doq_dso_read
+  VAULT_AUTH_PATH: jwt
+  VAULT_SERVER_URL: https://ssdlc-vault-dev.soc.int.bell.ca
+  VAULT_NAMESPACE: doq_dso
+  CX_BARCODE: "DVO"
+  SAST_TEAM: "/CxServer/Bell/DOQ NC"
+  SAST_PRESET: "High and Medium"
+
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "$CI_DEFAULT_BRANCH"
+      variables:
+        DEPLOY_ENVIRONMENT: qa
+        ARTIFACTORY_REPOSITORY: shared-templates-maven-qa-local
+        BUILD_VERSION_COMMIT: $CI_COMMIT_SHORT_SHA
+        BUILD_VERSION: $BUILD_VERSION_COMMIT
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+      variables:
+        DEPLOY_ENVIRONMENT: prod
+        ARTIFACTORY_REPOSITORY: shared-templates-maven-prod-local
+        BUILD_VERSION_COMMIT: $CI_COMMIT_TAG
+        BUILD_VERSION: $BUILD_VERSION_COMMIT
+
+stages:  # List of stages for jobs, and their order of execution
+  - build
+  - build-artifact
+  - scanning
+  - artifact-tagging
+  - verification
+  - autotag
+  - deploy
+
+.prepare_step: &prepare_step
+  - apt update && apt install make
+
+.source: &source
+    project: 'smartcore-pnt/shared/devex/pipeline-templates'
+    # ref: '28-add-jfrog-xray-scanner' # remove this to reference latest template version
+
+include: 
+  - <<: *source
+    file:
+      - 'ci-templates/.build-template.yml'
+      - 'ci-templates/.unit-test-template.yml'
+      - 'ci-templates/.build-push-image-template.yml'
+      - 'ci-templates/.build-push-image-metadata-template.yml'
+      - 'ci-templates/.scan-sonarqube-template.yml'
+      - 'ci-templates/.tag-artifact-template.yml'
+      - 'ci-templates/.verify-template.yml'
+      - 'ci-templates/.scan-checkmarx-template.yml'
+      - 'ci-templates/.scan-jfrog-xray-template.yml'
+
+build: 
+  extends: .build
+  before_script:
+    - env
+    - *prepare_step
+
+unit-test:
+  extends: .unit-test
+  before_script:
+    - *prepare_step
+  variables:
+    ADDITIONAL_ARTIFACT_PATH1: ".m2/repository"
+    ADDITIONAL_ARTIFACT_PATH2: "target"
+create-publish-artifact:
+  extends: .build-push-image
+  stage: build-artifact
+  variables:
+    ARTIFACTORY_REPOSITORY_URL: "https://artifactory.int.bell.ca:443/artifactory/$ARTIFACTORY_REPOSITORY"  
+  before_script:
+    - *prepare_step
+
+publish-artifact-metadata:
+  extends: .build-push-image-metadata
+  stage: build-artifact  
+  needs:
+    - job: create-publish-artifact
+      artifacts: true
+
+sonarqube-check:
+  extends: .scan-sonarqube
+
+checkmarks-check:
+  extends: .scan-checkmarks
+
+xray-check:
+  extends: .jfrog-xray-scan
+
+tag-artifact:
+  extends: .tag-artifact
+  services:
+    - name: shared-docker-remote.artifactory.int.bell.ca/docker:20.10.16-dind
+      alias: docker
+
+verify:
+  extends: .verify
+  variables:
+    JFROG_ARTIFACT_PATH: "$ARTIFACTORY_REPOSITORY/com/example/demo/$BUILD_VERSION/demo-$BUILD_VERSION.war"
+
+verify-main:
+  extends: .verify-main
+  variables:
+    JFROG_ARTIFACT_PATH: "$ARTIFACTORY_REPOSITORY/com/example/demo/$BUILD_VERSION/demo-$BUILD_VERSION.war"
+
+prep_release:
+  stage: autotag
+  script: |
+    git fetch --tags
+    LATEST_TAG=$(git tag | sort -rV | head -n1)
+    if [[ "$LATEST_TAG" == "" ]]; then
+      NEW_TAG="0.0.1"
+      echo "No tags found. Starting with ${NEW_TAG}"
+    else
+      MAJOR=$(echo ${LATEST_TAG} | cut -d. -f1)
+      MINOR=$(echo ${LATEST_TAG} | cut -d. -f2)
+      PATCH=$(echo ${LATEST_TAG} | cut -d. -f3)
+      NEW_PATCH=$((PATCH+1))
+      NEW_TAG="${MAJOR}.${MINOR}.${NEW_PATCH}"
+      echo "Incrementing ${LATEST_TAG} to ${NEW_TAG}"
+    fi
+    echo "IMAGE_VERSION=${NEW_TAG}" > variables.env
+  artifacts:
+    reports:
+      dotenv: variables.env
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+release:
+  stage: autotag
+  needs: ["prep_release"]
+  image:
+    name: registry.gitlab.com/gitlab-org/release-cli:latest
+  script:
+    - echo "Running Release for $IMAGE_VERSION"
+  release:
+    name: "Release $IMAGE_VERSION"
+    description: "Automated Release Creation for $IMAGE_VERSION"
+    tag_name: "$IMAGE_VERSION"
+    ref: "$CI_COMMIT_SHA"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+deploy:
+  stage: deploy
+  environment:
+    name: $DEPLOY_ENVIRONMENT
+  script:
+    - make _deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == "$CI_DEFAULT_BRANCH"
+    - if: $CI_COMMIT_TAG
+
+test-deploy:
+  stage: deploy
+  needs: ["deploy"]
+  environment:
+    name: $DEPLOY_ENVIRONMENT
+  script:
+    - make _test-deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == "$CI_DEFAULT_BRANCH"
+    - if: $CI_COMMIT_TAG
+    
+  

@@ -1,0 +1,46 @@
+version: "3.9"
+
+services:
+  # Jfrog properties container which adds properties to a specific artifact
+  add-property:
+    image: shared-templates-docker-local.artifactory.int.bell.ca:443/jfrog-properties:latest
+    environment:
+      - JFROG_ARTIFACTORY_URL
+      - JFROG_ARTIFACTORY_USER
+      - JFROG_ARTIFACTORY_PASSWORD
+      - JFROG_ARTIFACT_PATH
+      - JFROG_ARTIFACT_PROPERTIES
+      - HTTP_PROXY
+      - HTTPS_PROXY
+      - NO_PROXY
+    command: [ "add" ]
+
+  # Application container that has application stack dependencies and make executable
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        HTTP_PROXY: $HTTP_PROXY
+        HTTPS_PROXY: $HTTPS_PROXY
+    volumes:
+      - ./:/app
+    working_dir: /app
+    environment:
+      - CI_COMMIT_SHORT_SHA
+      - HTTP_PROXY
+      - HTTPS_PROXY
+    ports:
+      - 8080:8080
+
+  maven-upload:
+    image: shared-docker-remote.artifactory.int.bell.ca:443/maven:3-eclipse-temurin-17
+    volumes:
+      - ./:/app
+    working_dir: /app
+    environment:
+      - ARTIFACTORY_USER
+      - ARTIFACTORY_TOKEN
+      - ARTIFACTORY_REPOSITORY_URL
+      - BUILD_VERSION
+    entrypoint: sh -c "mvn -s settings.xml versions:set -DnewVersion=$BUILD_VERSION && mvn -s settings.xml deploy -Dmaven.test.skip"
