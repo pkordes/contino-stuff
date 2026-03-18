@@ -1,0 +1,53 @@
+name: PR and Main CICD Build
+
+on:
+  push:
+    branches:
+      - 'main'
+    tags-ignore:
+      - '*'
+  pull_request:
+    branches:
+      - 'main'
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - '.gitignore'
+
+permissions:
+  contents: read
+  packages: write
+  pull-requests: read
+  statuses: write
+  security-events: write
+
+jobs:
+  # ALWAYS call the CI job first to ensure unit testing all pass before proceeding
+  CI: # Call build/unit-test workflow
+    uses: ./.github/workflows/branch.yml  # use the callable CI job to run unit tests
+    secrets: inherit
+
+  Build_Images:
+    needs: [CI]
+    uses: Fitch-Group/workflow-templates/.github/workflows/image-build-scan.yml@main  # use the callable job
+    with:
+      artifactory_repo: ${{ vars.ARTIFACTORY_REPO }}
+      artifactory_image: ${{ vars.ARTIFACTORY_IMAGE }}
+      ecr_image: ${{ vars.ECR_IMAGE }}
+      buildtest_artifact: ${{ needs.CI.outputs.build_artifact }}
+      artifact_path: ${{ needs.CI.outputs.build_artifact_path }}
+      dockerfile: docker/Dockerfile
+      build_args: |
+        DOTNET_VERSION=8.0
+      ARTIFACTORY_USER: ${{ vars.JF_ADMIN_USER }}
+    secrets:
+      ARTIFACTORY_TOKEN: ${{ secrets.JF_ADMIN_TOKEN }}
+
+  Auto-Tag: 
+    needs: Build_Images
+    if: github.ref == 'refs/heads/main'
+    uses: Fitch-Group/workflow-templates/.github/workflows/autotag.yml@main  # use the callable job
+    secrets: inherit
+
+
+  

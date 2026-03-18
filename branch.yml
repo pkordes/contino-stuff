@@ -1,0 +1,33 @@
+name: CI branch build
+
+on:
+  push:
+    branches-ignore:
+      - 'main'
+    tags-ignore:
+      - '*'
+    paths-ignore:
+      - 'docs/**'
+      - 'docker/**'
+      - 'README.md'
+      - '.git'
+  workflow_call:
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  ci_build:
+    uses: Fitch-Group/workflow-templates/.github/workflows/dotnet-ci.yml@main  # use the callable CI job
+    secrets: inherit
+    with:
+        dotnet_version: "8.0"
+        scan_path: ./app
+        build_artifact: buildartifacts
+        build_artifact_path: publish
+        test_artifact: testartifacts
+        test_artifact_path: TestResults
+
+        
